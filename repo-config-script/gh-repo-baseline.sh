@@ -2,6 +2,7 @@
 #
 # gh-repo-baseline.sh: apply a repository baseline through the GitHub CLI.
 # Built-in defaults, overridden by an INI file. Safe to run repeatedly.
+# If the file defines any ruleset, the built-in rulesets are not used.
 # Runs on bash 3.2 or later. If started with zsh or sh, it restarts itself in bash.
 #
 # Exit codes: 0 success, 1 one or more changes failed, 2 usage or config error,
@@ -23,7 +24,7 @@ set -u
 set -o pipefail
 
 SCRIPT_NAME="gh-repo-baseline"
-SCRIPT_VERSION="1.0.1"
+SCRIPT_VERSION="2.0.0"
 
 DRY_RUN=false
 CONFIG_PATH=""
@@ -48,8 +49,11 @@ COUNT_UNCHANGED=0
 COUNT_FAILED=0
 COUNT_WARNINGS=0
 VALIDATION_ERRORS=0
+BYPASS_JSON=""
+OWNER_TYPE=""
+CURRENT_VISIBILITY=""
 
-RULESET_KEYS="enabled target enforcement include exclude bypass_teams rules
+RULESET_KEYS="enabled target enforcement include exclude bypass_teams bypass_users rules
 required_approving_review_count dismiss_stale_reviews_on_push require_code_owner_review
 require_last_push_approval required_review_thread_resolution allowed_merge_methods
 strict_required_status_checks status_checks status_check_integration_id
@@ -102,6 +106,9 @@ can_approve_pull_request_reviews = false
 # team-slug = pull | triage | push | maintain | admin
 [teams]
 
+# The rulesets below apply only when your file has no [ruleset] section.
+# If it has any, yours are the only rulesets used and nothing is inherited.
+
 [ruleset "protect-main"]
 target = branch
 enforcement = active
@@ -109,6 +116,8 @@ include = ~DEFAULT_BRANCH
 exclude =
 # team-slug or team-slug:mode, comma separated. Mode: pull_request | always | exempt
 bypass_teams =
+# username or username:mode. Prefer a team: personal access is easy to forget.
+bypass_users =
 rules = deletion, non_fast_forward, required_linear_history, required_signatures, pull_request, required_status_checks
 required_approving_review_count = 2
 dismiss_stale_reviews_on_push = true
@@ -556,20 +565,22 @@ $(split_list "$(ruleset_get "$name" allowed_merge_methods squash)")
 METHODS_END
   fi
 
-  while IFS= read -r entry; do
-    [ -z "$entry" ] && continue
-    is_name "${entry%%:*}" || config_error "${label}: invalid bypass team '${entry%%:*}'"
-    case "$entry" in
-      *:*) mode="${entry#*:}" ;;
-      *) mode=$(default_bypass_mode "$target") ;;
-    esac
-    require_one_of "${label} bypass mode" "$mode" "pull_request always exempt"
-    if [ "$mode" = pull_request ] && [ "$target" != branch ]; then
-      config_error "${label}: bypass mode pull_request is only valid for branch rulesets"
-    fi
-  done <<BYPASS_END
-$(split_list "$(ruleset_get "$name" bypass_teams)")
+  for key in bypass_teams bypass_users; do
+    while IFS= read -r entry; do
+      [ -z "$entry" ] && continue
+      is_name "${entry%%:*}" || config_error "${label} ${key}: invalid name '${entry%%:*}'"
+      case "$entry" in
+        *:*) mode="${entry#*:}" ;;
+        *) mode=$(default_bypass_mode "$target") ;;
+      esac
+      require_one_of "${label} ${key} mode" "$mode" "pull_request always exempt"
+      if [ "$mode" = pull_request ] && [ "$target" != branch ]; then
+        config_error "${label} ${key}: mode pull_request is only valid for branch rulesets"
+      fi
+    done <<BYPASS_END
+$(split_list "$(ruleset_get "$name" "$key")")
 BYPASS_END
+  done
 }
 
 default_bypass_mode() {
@@ -580,12 +591,33 @@ default_bypass_mode() {
   fi
 }
 
+# Rulesets are all or nothing: if the user file (the store lines after
+# DEFAULT_LINES) defines any, every built-in ruleset is removed.
+select_rulesets() {
+  local default_lines="$1"
+  local filtered="${TMP_DIR}/config.filtered"
+  local source="built-in defaults"
+  local names
+
+  if awk -F '\t' -v last="$default_lines" \
+    'NR > last && $1 ~ /^ruleset:/ { found = 1 } END { exit !found }' "$STORE"; then
+    awk -F '\t' -v last="$default_lines" 'NR > last || $1 !~ /^ruleset:/' "$STORE" > "$filtered"
+    mv "$filtered" "$STORE"
+    source="config file"
+  fi
+
+  names=$(ruleset_names | paste -s -d, -)
+  log_info "Rulesets from ${source}: ${names//,/, }"
+}
+
 load_configuration() {
   local defaults="${TMP_DIR}/defaults.ini"
+  local default_lines
   local name
 
   print_defaults > "$defaults"
   load_ini "$defaults" "defaults" false
+  default_lines=$(wc -l < "$STORE")
 
   if [ -n "$CONFIG_PATH" ]; then
     [ -r "$CONFIG_PATH" ] || die 2 "Config file not found or unreadable: $CONFIG_PATH"
@@ -594,6 +626,8 @@ load_configuration() {
   else
     log_warn "No config file supplied, using built-in defaults"
   fi
+
+  select_rulesets "$default_lines"
 
   OWNER="${CLI_OWNER:-$(config_get repository owner)}"
   REPO="${CLI_REPO:-$(config_get repository name)}"
@@ -709,17 +743,46 @@ check_prerequisites() {
   log_info "Prerequisites met: bash ${BASH_VERSION}, $(gh --version 2>/dev/null | head -n 1)"
 }
 
-# Returns 1 when the repository does not exist yet and this is a dry run.
-ensure_repository() {
+# Creates the repository for an organisation, or for your own user account.
+create_repository() {
   local visibility
+  local endpoint="orgs/${OWNER}/repos"
   local body="${TMP_DIR}/create.json"
 
-  if gh_run api "repos/${SLUG}" --jq '"\(.permissions.admin) \(.archived)"'; then
-    case "$(cat "$OUT_FILE")" in
-      "true false") unchanged "repository ${SLUG} exists" ;;
-      "true true") die 3 "Repository ${SLUG} is archived" ;;
-      *) die 3 "Admin permission on ${SLUG} is required" ;;
-    esac
+  visibility=$(config_get repository visibility)
+  visibility="${visibility:-private}"
+
+  gh_run api "users/${OWNER}" --jq '.type' || die 1 "Cannot find owner ${OWNER}: $(gh_error)"
+  OWNER_TYPE=$(cat "$OUT_FILE")
+  CURRENT_VISIBILITY="$visibility"
+
+  if [ "$OWNER_TYPE" = User ]; then
+    gh_run api user --jq '.login' || die 1 "Cannot read your GitHub login: $(gh_error)"
+    [ "$(tr "[:upper:]" "[:lower:]" < "$OUT_FILE")" = "$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')" ] \
+      || die 3 "You can only create a personal repository under your own account"
+    [ "$visibility" != internal ] || die 2 "Personal repositories cannot be internal"
+    endpoint="user/repos"
+    local private=true
+    [ "$visibility" = public ] && private=false
+    printf '{"name":%s,"private":%s,"auto_init":true}\n' "$(json_string "$REPO")" "$private" > "$body"
+  else
+    printf '{"name":%s,"visibility":%s,"auto_init":true}\n' \
+      "$(json_string "$REPO")" "$(json_string "$visibility")" > "$body"
+  fi
+
+  apply_change "create ${visibility} repository ${SLUG}" api -X POST "$endpoint" --input "$body" \
+    || die 1 "Cannot continue without the repository"
+}
+
+# Returns 1 when the repository does not exist yet and this is a dry run.
+ensure_repository() {
+  local admin archived
+
+  if gh_run api "repos/${SLUG}" --jq '"\(.permissions.admin) \(.archived) \(.owner.type) \(.visibility)"'; then
+    read -r admin archived OWNER_TYPE CURRENT_VISIBILITY < "$OUT_FILE"
+    [ "$admin" = true ] || die 3 "Admin permission on ${SLUG} is required"
+    [ "$archived" = false ] || die 3 "Repository ${SLUG} is archived"
+    unchanged "repository ${SLUG} exists (owner type ${OWNER_TYPE}, ${CURRENT_VISIBILITY})"
     return 0
   fi
 
@@ -729,22 +792,57 @@ ensure_repository() {
     die 1 "Repository ${SLUG} was not found, or you cannot see it. Create it, or set create_if_missing = true."
   fi
 
-  visibility=$(config_get repository visibility)
-  visibility="${visibility:-private}"
-  printf '{"name":%s,"visibility":%s,"auto_init":true}\n' \
-    "$(json_string "$REPO")" "$(json_string "$visibility")" > "$body"
-
-  apply_change "create ${visibility} repository ${SLUG}" api -X POST "orgs/${OWNER}/repos" --input "$body" \
-    || die 1 "Cannot continue without the repository"
-
+  create_repository
   [ "$DRY_RUN" = true ] && return 1
   return 0
 }
 
+# Forking control and push rulesets exist only for organisation repositories
+# that are private or internal, judged on the visibility the run will leave.
+is_org_private() {
+  local visibility="$CURRENT_VISIBILITY"
+  if [ "$(config_get repository change_visibility)" = true ] && [ -n "$(config_get repository visibility)" ]; then
+    visibility=$(config_get repository visibility)
+  fi
+  [ "$OWNER_TYPE" = Organization ] && [ "$visibility" != public ]
+}
+
+# One rejected setting fails the whole request, so fall back to one at a time.
+update_repository() {
+  local fields="$1"
+  local changes="$2"
+  local body="${TMP_DIR}/repository.json"
+  local line key payload
+
+  printf '{%s}\n' "$(paste -s -d, "$fields")" > "$body"
+
+  if [ "$DRY_RUN" = true ]; then
+    apply_change "repository settings (${changes})"
+    return 0
+  fi
+
+  if gh_run api -X PATCH "repos/${SLUG}" --input "$body"; then
+    COUNT_CHANGED=$((COUNT_CHANGED + 1))
+    log_info "Changed: repository settings (${changes})"
+    return 0
+  fi
+
+  log_warn "Combined settings update rejected, applying one at a time: $(gh_error)"
+  while IFS= read -r line; do
+    key="${line#\"}"
+    key="${key%%\"*}"
+    payload="$line"
+    if [ "$key" = squash_merge_commit_message ]; then
+      payload="${line},\"squash_merge_commit_title\":$(json_string "$(config_get repository squash_merge_commit_title)")"
+    fi
+    printf '{%s}\n' "$payload" > "$body"
+    apply_change "repository setting ${key}" api -X PATCH "repos/${SLUG}" --input "$body"
+  done < "$fields"
+}
+
 apply_repository_settings() {
   local current="${TMP_DIR}/repository.current"
-  local body="${TMP_DIR}/repository.json"
-  local fields=""
+  local fields="${TMP_DIR}/repository.fields"
   local changes=""
   local key
   local value
@@ -759,6 +857,7 @@ apply_repository_settings() {
     return 1
   fi
   cp "$OUT_FILE" "$current"
+  : > "$fields"
 
   for key in visibility description default_branch allow_forking has_issues has_wiki has_projects \
     allow_squash_merge allow_merge_commit allow_rebase_merge allow_auto_merge allow_update_branch \
@@ -769,7 +868,12 @@ apply_repository_settings() {
     grep -Fxq -- "${key}=${value}" "$current" && continue
 
     if [ "$key" = visibility ] && [ "$(config_get repository change_visibility)" != true ]; then
-      log_warn "Visibility differs from '${value}' and change_visibility is false, leaving it as it is"
+      log_warn "Repository is ${CURRENT_VISIBILITY} but the config says ${value}. Not changed: change_visibility is false"
+      continue
+    fi
+
+    if [ "$key" = allow_forking ] && ! is_org_private; then
+      log_warn "Skipped: allow_forking applies only to private or internal organisation repositories"
       continue
     fi
 
@@ -781,23 +885,21 @@ apply_repository_settings() {
         ;;
       *) value=$(json_string "$value") ;;
     esac
-    fields="${fields:+${fields},}\"${key}\":${value}"
+    printf '"%s":%s\n' "$key" "$value" >> "$fields"
     changes="${changes:+${changes}, }${key}"
   done
 
   # GitHub requires the squash title whenever the squash message is sent.
-  case "$fields" in
-    *'"squash_merge_commit_title"'*) ;;
-    *'"squash_merge_commit_message"'*)
-      fields="${fields},\"squash_merge_commit_title\":$(json_string "$(config_get repository squash_merge_commit_title)")"
-      ;;
-  esac
+  if grep -q '^"squash_merge_commit_message"' "$fields" \
+    && ! grep -q '^"squash_merge_commit_title"' "$fields"; then
+    printf '"squash_merge_commit_title":%s\n' \
+      "$(json_string "$(config_get repository squash_merge_commit_title)")" >> "$fields"
+  fi
 
-  if [ -z "$fields" ]; then
-    unchanged "repository settings"
+  if [ -s "$fields" ]; then
+    update_repository "$fields" "$changes"
   else
-    printf '{%s}\n' "$fields" > "$body"
-    apply_change "repository settings (${changes})" api -X PATCH "repos/${SLUG}" --input "$body"
+    unchanged "repository settings"
   fi
 
   # The REST update call does not document has_discussions, so use gh repo edit.
@@ -916,6 +1018,11 @@ apply_team_access() {
   local current
   local body="${TMP_DIR}/team.json"
 
+  if [ "$OWNER_TYPE" = User ]; then
+    [ -z "$(team_slugs)" ] || log_warn "Skipped: [teams] needs an organisation, and ${OWNER} is a user account"
+    return 0
+  fi
+
   while IFS= read -r slug; do
     [ -z "$slug" ] && continue
     permission=$(config_get teams "$slug")
@@ -986,6 +1093,54 @@ $(split_list "$2")
 ITEMS_END
 }
 
+# add_bypass_actors RULESET TARGET Team|User DESIRED_LINES_FILE
+# Looks up each numeric ID and appends to BYPASS_JSON.
+add_bypass_actors() {
+  local name="$1"
+  local target="$2"
+  local kind="$3"
+  local desired="$4"
+  local key endpoint entry actor mode id
+
+  if [ "$kind" = Team ]; then
+    key=bypass_teams
+  else
+    key=bypass_users
+  fi
+
+  if [ "$kind" = Team ] && [ "$OWNER_TYPE" = User ]; then
+    [ -z "$(ruleset_get "$name" "$key")" ] \
+      || log_warn "Ruleset \"${name}\": bypass_teams skipped, personal repositories have no teams"
+    return 0
+  fi
+
+  while IFS= read -r entry; do
+    [ -z "$entry" ] && continue
+    actor="${entry%%:*}"
+    case "$entry" in
+      *:*) mode="${entry#*:}" ;;
+      *) mode=$(default_bypass_mode "$target") ;;
+    esac
+    if [ "$kind" = Team ]; then
+      endpoint="orgs/${OWNER}/teams/${actor}"
+    else
+      endpoint="users/${actor}"
+    fi
+    if ! gh_run api "$endpoint" --jq '.id'; then
+      log_error "Ruleset \"${name}\": cannot find ${key} entry '${actor}': $(gh_error)"
+      return 1
+    fi
+    id=$(cat "$OUT_FILE")
+    if [ "$kind" = User ]; then
+      log_warn "Ruleset \"${name}\": user '${actor}' is configured to bypass it (mode ${mode})"
+    fi
+    printf 'bypass=%s:%s:%s\n' "$kind" "$id" "$mode" >> "$desired"
+    BYPASS_JSON="${BYPASS_JSON:+${BYPASS_JSON},}{\"actor_id\":${id},\"actor_type\":\"${kind}\",\"bypass_mode\":\"${mode}\"}"
+  done <<ACTORS_END
+$(split_list "$(ruleset_get "$name" "$key")")
+ACTORS_END
+}
+
 # Writes the API request body and the matching comparison lines for one ruleset.
 build_ruleset() {
   local name="$1"
@@ -1001,8 +1156,6 @@ build_ruleset() {
   local rule
   local parameters
   local entry
-  local team
-  local mode
   local rule_json
 
   target=$(ruleset_get "$name" target branch)
@@ -1017,22 +1170,10 @@ build_ruleset() {
     conditions="\"conditions\":{\"ref_name\":{\"include\":$(json_string_array "$include"),\"exclude\":$(json_string_array "$exclude")}},"
   fi
 
-  while IFS= read -r entry; do
-    [ -z "$entry" ] && continue
-    team="${entry%%:*}"
-    case "$entry" in
-      *:*) mode="${entry#*:}" ;;
-      *) mode=$(default_bypass_mode "$target") ;;
-    esac
-    if ! gh_run api "orgs/${OWNER}/teams/${team}" --jq '.id'; then
-      log_error "Ruleset \"${name}\": cannot find bypass team '${team}': $(gh_error)"
-      return 1
-    fi
-    printf 'bypass=Team:%s:%s\n' "$(cat "$OUT_FILE")" "$mode" >> "$desired"
-    actors="${actors:+${actors},}{\"actor_id\":$(cat "$OUT_FILE"),\"actor_type\":\"Team\",\"bypass_mode\":\"${mode}\"}"
-  done <<BYPASS_END
-$(split_list "$(ruleset_get "$name" bypass_teams)")
-BYPASS_END
+  BYPASS_JSON=""
+  add_bypass_actors "$name" "$target" Team "$desired" || return 1
+  add_bypass_actors "$name" "$target" User "$desired" || return 1
+  actors="$BYPASS_JSON"
 
   while IFS= read -r rule; do
     [ -z "$rule" ] && continue
@@ -1135,6 +1276,11 @@ apply_rulesets() {
     [ -z "$name" ] && continue
     if [ "$(ruleset_get "$name" enabled true)" = false ]; then
       log_info "Skipped: ruleset \"${name}\" has enabled = false"
+      continue
+    fi
+
+    if [ "$(ruleset_get "$name" target branch)" = push ] && ! is_org_private; then
+      log_warn "Skipped: ruleset \"${name}\", push rulesets need a private or internal organisation repository"
       continue
     fi
 

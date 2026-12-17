@@ -1,16 +1,18 @@
 # gh-repo-baseline
 
-Applies a standard set of settings, team access and rulesets to a GitHub organisation repository, from one script and an INI file.
+Applies a standard set of settings, team access and rulesets to a GitHub repository, from one script and an INI file.
 
 Run it as often as you like. It compares the repository with your configuration and writes only the differences.
 
-Version 1.0.1.
+Version 2.0.0.
+
+Upgrading from 1.x: rulesets no longer merge with the built-in ones. If your file has any `[ruleset]` section, check that each ruleset you want is written out in full. A short override such as only `bypass_teams` now stops with `rules is empty`.
 
 ## Before first use
 
-This version has been tested against a simulated `gh` CLI on bash 5.2, and launched from zsh and sh. It has **not** been run against real GitHub or on bash 3.2.
+Testing has mostly used a simulated `gh` CLI. Against real GitHub, only an earlier version has created branch and tag rulesets on a public personal repository. Organisation repositories and bash 3.2 are untested.
 
-Try it on a sandbox repository first and run it twice. The second run should report `changed=0`.
+Try a sandbox repository first and run it twice. The second run should report `changed=0`.
 
 ## Requirements
 
@@ -23,6 +25,18 @@ Try it on a sandbox repository first and run it twice. The second run should rep
 | GitHub plan | Rulesets on private repositories need a paid plan. Push rulesets need Team or Enterprise. `internal` visibility and `evaluate` enforcement need Enterprise |
 
 No `jq`, `yq` or Python is needed.
+
+## Personal and public repositories
+
+The baseline is designed for private organisation repositories. Elsewhere the script skips what GitHub does not offer and logs a `[WARN]`.
+
+| Setting | Organisation, private or internal | Organisation, public | Personal account |
+|---|---|---|---|
+| `allow_forking` | Applied | Skipped | Skipped |
+| Push rulesets | Applied | Skipped | Skipped |
+| `[teams]` and `bypass_teams` | Applied | Applied | Skipped |
+
+On GitHub Free, rulesets work on public repositories only.
 
 ## Install
 
@@ -48,7 +62,7 @@ For unattended runs, `gh` reads a token from the `GH_TOKEN` environment variable
 | File | Purpose |
 |---|---|
 | `gh-repo-baseline.sh` | The script, including the built-in defaults |
-| `repo-baseline.example.ini` | A short, typical override file. Start here |
+| `repo-baseline.example.ini` | A typical customer file. Start here |
 | `repo-baseline.full.ini` | Every supported option, with comments |
 
 ## First run
@@ -109,12 +123,24 @@ done
 
 ### How files combine
 
-The built-in defaults load first, then your file. Your value wins, key by key.
+Rulesets and other settings behave differently.
+
+**Rulesets are all or nothing.**
+
+| Your file | Rulesets applied |
+|---|---|
+| No `[ruleset]` section | The built-in [default rulesets](#default-rulesets) |
+| One or more `[ruleset]` sections | Only yours. Nothing is inherited from the built-in ones, even under the same name |
+
+The log states which applies, for example `Rulesets from config file: protect-main, protect-release-tags`.
+
+**`[repository]`, `[security]` and `[actions]` merge key by key.** Your value wins.
 
 - Only include what differs.
-- Lists are replaced, not merged. To remove one rule, list the rules you want to keep.
-- A new `[ruleset "name"]` section adds a ruleset.
-- An unknown section or key stops the run before anything is written.
+- Commenting out or deleting a line gives you the default. It does not switch the feature off.
+- Lists are replaced, not merged.
+
+An unknown section or key stops the run before anything is written.
 
 ### Syntax
 
@@ -182,9 +208,20 @@ One line per team: `team-slug = permission`.
 
 Permissions are `pull`, `triage`, `push`, `maintain` and `admin`. No teams are set by default.
 
+Teams belong to the organisation. This section only sets an existing team's permission on this repository. The script does not create teams or change their members, because a membership change applies to every repository the team can access.
+
+To add someone (needs organisation owner or team maintainer):
+
+```bash
+gh auth refresh -s admin:org
+gh api -X PUT orgs/ORG/teams/TEAM_SLUG/memberships/USERNAME -f role=member
+```
+
+This fails for teams synchronised from an identity provider. Change the group there instead.
+
 ### `[ruleset "name"]`
 
-The name identifies the ruleset on GitHub. The fallback applies to rulesets you add, and to any key you set to blank.
+The name identifies the ruleset on GitHub. A key you leave out or set to blank takes the fallback below, which is not always the value used by the default ruleset.
 
 | Key | Fallback | Values and notes |
 |---|---|---|
@@ -194,6 +231,7 @@ The name identifies the ruleset on GitHub. The fallback applies to rulesets you 
 | `include` | none | Ref patterns. Required for `branch` and `tag` |
 | `exclude` | none | Ref patterns |
 | `bypass_teams` | none | `team-slug` or `team-slug:mode` |
+| `bypass_users` | none | `username` or `username:mode`. Logs a warning on each run |
 | `rules` | none | Required. See below |
 | `required_approving_review_count` | `1` | Whole number |
 | `dismiss_stale_reviews_on_push` | `true` | Boolean |
@@ -216,9 +254,13 @@ The name identifies the ruleset on GitHub. The fallback applies to rulesets you 
 
 `pull_request` and `required_status_checks` are intended for branch rulesets.
 
+Prefer `bypass_teams` to `bypass_users`. A named user keeps the bypass until someone edits the file and runs it again, while team membership is managed in one place.
+
 Bypass modes are `pull_request` (branch only, and the branch default), `always` (the default elsewhere) and `exempt`.
 
 ## Default rulesets
+
+Applied only when your file has **no** `[ruleset]` section. To change one, copy all of them from `--print-defaults` into your file and edit.
 
 | Ruleset | Protects | Effect |
 |---|---|---|
@@ -248,7 +290,7 @@ Then add the public key to GitHub as a signing key.
 | Rulesets in the configuration | Rules and bypass list are replaced to match |
 | Rulesets not in the configuration | Left alone, with a `[WARN]` |
 | Renamed ruleset | A new one is created. Delete the old one by hand |
-| Removed ruleset section | Nothing is deleted. To switch one off, use `enforcement = disabled` |
+| Removed ruleset section | Nothing is deleted from GitHub. To switch one off, keep the section with `enforcement = disabled` |
 | Removed team line | The team keeps its access |
 | Organisation rulesets | Not read or changed |
 | Files in the repository | Not changed |
@@ -298,6 +340,7 @@ After a failure, fix the cause and run again. Completed changes are detected and
 | `was not found, or you cannot see it` | Check the names and your access, or set `create_if_missing = true` |
 | `Admin permission on ... is required` | Ask for admin on the repository |
 | `unknown key` | Check the spelling against the tables above |
+| `rules is empty` or `include is required` | Write the ruleset out in full. It inherits nothing |
 | `cannot find bypass team` | Create the team or correct the slug |
 | Ruleset fails with HTTP 403 or 422 | Check your GitHub plan supports it. `enabled = false` skips it |
 | Repository settings fail, mentioning forking | Organisation policy controls it. Set `allow_forking =` (blank) |
