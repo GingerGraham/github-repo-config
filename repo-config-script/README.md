@@ -4,7 +4,7 @@ Applies a standard set of settings, team access and rulesets to a GitHub reposit
 
 Run it as often as you like. It compares the repository with your configuration and writes only the differences.
 
-Version 2.1.0.
+Version 2.2.0.
 
 Upgrading from 1.x: rulesets no longer merge with the built-in ones. If your file has any `[ruleset]` section, check that each ruleset you want is written out in full. A short override such as only `bypass_teams` now stops with `rules is empty`.
 
@@ -24,7 +24,7 @@ Try a sandbox repository first and run it twice. The second run should report `c
 | Teams | Must already exist in the organisation |
 | GitHub plan | Rulesets on private repositories need a paid plan. Push rulesets need Team or Enterprise. `internal` visibility and `evaluate` enforcement need Enterprise |
 
-No `jq`, `yq` or Python is needed.
+No `yq` or Python is needed. `jq` is needed only for a [JSON config file](#whole-repository-as-json). Where installed, it also checks [ruleset files](#rulesets-from-files) before they are sent.
 
 ## Personal and public repositories
 
@@ -101,13 +101,15 @@ If the repository does not exist and `create_if_missing = true`, a dry run can o
 
 | Option | Description |
 |---|---|
-| `-c`, `--config FILE` | INI file that overrides the defaults |
+| `-c`, `--config FILE` | INI or JSON file that overrides the defaults |
 | `-o`, `--owner ORG` | Organisation. Overrides the file |
 | `-r`, `--repo NAME` | Repository. Overrides the file |
 | `-n`, `--dry-run` | Show what would change |
 | `--enforcement MODE` | Set **every** ruleset to `active`, `disabled` or `evaluate` |
 | `--log-dir DIR` | Log directory. Default `./logs` |
 | `--export-unmanaged DIR` | Save rulesets the config does not manage as JSON files |
+| `--export-config FILE` | Write a repository's settings to a `.json` file and stop. Read only. Needs `-o` and `-r` |
+| `--accept-unverified` | Without `jq`, apply ruleset files without prompting |
 | `--print-defaults` | Print the built-in defaults |
 | `--version` | Print the version |
 | `-h`, `--help` | Show help |
@@ -315,13 +317,68 @@ To keep a copy for review, add `--export-unmanaged`. It combines with `--dry-run
 
 Each ruleset is written to `<name>.json`, with characters other than letters, digits, `.`, `_` and `-` replaced. Running again overwrites the file if the ruleset has changed, so keep the directory under version control. Files for rulesets since deleted from GitHub are not removed.
 
-The script does not apply these files yet. To recreate a ruleset that no longer exists:
+## Rulesets from files
 
-```bash
-gh api -X POST repos/OWNER/REPO/rulesets --input .github/rulesets/NAME.json
+To bring an exported ruleset under management, point a section at it:
+
+```ini
+[ruleset "hand made"]
+source = rulesets/hand-made.json
 ```
 
-The files hold numeric IDs for teams, users and apps, so check `bypass_actors` before using one in another organisation.
+- The path is relative to the config file.
+- The section name must match the `name` in the file.
+- `enabled` is the only other key allowed. `--enforcement` still applies.
+- It counts as a ruleset section. If your file had none before, copy in the default rulesets you want to keep, or they stop being applied.
+
+The file is sent to GitHub as written, apart from removing a byte order mark, tidying whitespace and any `--enforcement` override. It is sent only when it differs from GitHub's copy.
+
+If it differs only in key order, or omits values that GitHub fills in, you get a `[WARN]` that GitHub stored no change, and it is sent again on every run. Export it again to stop that. A dry run cannot tell those cases apart and reports an update.
+
+Without `jq` the script cannot check the file first. It asks before going ahead. With no terminal, such as in a pipeline, it stops unless you pass `--accept-unverified`. GitHub still rejects anything invalid.
+
+The files hold numeric IDs for teams, users and apps. Check `bypass_actors` before using one in another organisation.
+
+## Whole repository as JSON
+
+Capture a repository, then apply the same settings to another:
+
+```bash
+./gh-repo-baseline.sh -o example-org -r lza-config-preprod --export-config lza.json
+./gh-repo-baseline.sh -c lza.json -r lza-config-prod --dry-run
+```
+
+`-o` and `-r` override the names in the file, so there is no need to edit them. To create the target if it is missing, add `"create_if_missing": true` under `repository`.
+
+```json
+{
+  "repository": { "owner": "example-org", "name": "lza-config-preprod", "has_wiki": false },
+  "security": { "vulnerability_alerts": true },
+  "actions": { "manage": true, "allowed_actions": "selected" },
+  "teams": { "platform-engineers": "push" },
+  "rulesets": [
+    {
+      "bypass_actors": [],
+      "conditions": { "ref_name": { "exclude": [], "include": ["~DEFAULT_BRANCH"] } },
+      "enforcement": "active",
+      "name": "protect-main",
+      "rules": [ { "type": "deletion" } ],
+      "target": "branch"
+    }
+  ]
+}
+```
+
+- Keys match the INI sections. Rulesets use GitHub's own format.
+- A missing setting takes the built-in default, as with INI.
+- With no `rulesets` key, the default rulesets apply. `"rulesets": []` means none.
+
+The export does not capture everything:
+
+- Only the settings this script manages. Not secrets, variables, environments, webhooks, collaborators added by name, or files.
+- Organisation rulesets are left out.
+- A team with a custom repository role is exported as the nearest built-in role. Applying the file would lower it to that role.
+- A blank description is not copied.
 
 ## Logs
 

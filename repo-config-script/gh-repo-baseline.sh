@@ -3,6 +3,7 @@
 # gh-repo-baseline.sh: apply a repository baseline through the GitHub CLI.
 # Built-in defaults, overridden by an INI file. Safe to run repeatedly.
 # If the file defines any ruleset, the built-in rulesets are not used.
+# A .json config file needs jq. Everything else needs only gh.
 # Runs on bash 3.2 or later. If started with zsh or sh, it restarts itself in bash.
 #
 # Exit codes: 0 success, 1 one or more changes failed, 2 usage or config error,
@@ -24,7 +25,7 @@ set -u
 set -o pipefail
 
 SCRIPT_NAME="gh-repo-baseline"
-SCRIPT_VERSION="2.1.0"
+SCRIPT_VERSION="2.2.0"
 
 DRY_RUN=false
 CONFIG_PATH=""
@@ -36,6 +37,11 @@ LOG_FILE=""
 ARGUMENT_ERROR=""
 EXPORT_DIR=""
 EXPORTED_NAMES=""
+EXPORT_CONFIG=""
+ACCEPT_UNVERIFIED=false
+CONFIG_DIR="."
+RULESETS_EXPLICIT=false
+SOURCE_COUNT=0
 
 TMP_DIR=""
 STORE=""
@@ -55,7 +61,7 @@ BYPASS_JSON=""
 OWNER_TYPE=""
 CURRENT_VISIBILITY=""
 
-RULESET_KEYS="enabled target enforcement include exclude bypass_teams bypass_users rules
+RULESET_KEYS="enabled source target enforcement include exclude bypass_teams bypass_users rules
 required_approving_review_count dismiss_stale_reviews_on_push require_code_owner_review
 require_last_push_approval required_review_thread_resolution allowed_merge_methods
 strict_required_status_checks status_checks status_check_integration_id
@@ -153,7 +159,7 @@ usage() {
   cat <<USAGE_END
 Usage: ${SCRIPT_NAME}.sh [options]
 
-  -c, --config FILE      INI file that overrides the built-in defaults
+  -c, --config FILE      INI or JSON file that overrides the built-in defaults
   -o, --owner ORG        Organisation (overrides the config file)
   -r, --repo NAME        Repository (overrides the config file)
   -n, --dry-run          Report what would change, write nothing to GitHub
@@ -161,6 +167,11 @@ Usage: ${SCRIPT_NAME}.sh [options]
       --log-dir DIR      Log directory (default: ./logs)
       --export-unmanaged DIR
                          Save rulesets the config does not manage as JSON files
+      --export-config FILE
+                         Write the repository's settings to a .json config file
+                         and stop. Needs --owner and --repo. Changes nothing
+      --accept-unverified
+                         Without jq, apply ruleset files without prompting
       --print-defaults   Print the built-in defaults as INI and exit
       --version          Print the version and exit
   -h, --help             Show this help
@@ -356,6 +367,25 @@ config_error() {
   log_error "Config: $*"
 }
 
+# True when the section and key are ones the script understands. The defaults
+# must be loaded first, because they list the valid keys.
+known_setting() {
+  local section="$1"
+  local key="$2"
+
+  case "$section" in
+    teams) return 0 ;;
+    ruleset:*)
+      # shellcheck disable=SC2086 # splitting the key list is intended
+      is_one_of "$key" $RULESET_KEYS
+      ;;
+    *)
+      S="$section" K="$key" awk -F '\t' \
+        '$1 == ENVIRON["S"] && $2 == ENVIRON["K"] { found = 1 } END { exit !found }' "$STORE"
+      ;;
+  esac
+}
+
 # load_ini FILE LABEL CHECK_KEYS
 load_ini() {
   local file="$1"
@@ -366,7 +396,6 @@ load_ini() {
   local section=""
   local key
   local value
-  local known
   local bom=$'\xef\xbb\xbf'
   local tab=$'\t'
 
@@ -415,28 +444,131 @@ load_ini() {
       continue
     fi
 
-    if [ "$check_keys" = true ] && [ "$section" != "invalid" ]; then
-      known=true
-      case "$section" in
-        teams) ;;
-        ruleset:*)
-          # shellcheck disable=SC2086 # splitting the key list is intended
-          is_one_of "$key" $RULESET_KEYS || known=false
-          ;;
-        *)
-          S="$section" K="$key" awk -F '\t' \
-            '$1 == ENVIRON["S"] && $2 == ENVIRON["K"] { found = 1 } END { exit !found }' "$STORE" \
-            || known=false
-          ;;
-      esac
-      if [ "$known" = false ]; then
-        config_error "${label} line ${number}: unknown key '${key}'"
-        continue
-      fi
+    if [ "$check_keys" = true ] && [ "$section" != "invalid" ] && ! known_setting "$section" "$key"; then
+      config_error "${label} line ${number}: unknown key '${key}'"
+      continue
     fi
 
     store_value "$section" "$key" "$value"
   done < "$file"
+}
+
+# One line per setting: section, key, value. Lists become comma separated.
+# shellcheck disable=SC2016 # $section is a jq variable
+JSON_SETTINGS_FILTER='
+def text:
+  if . == null then "" elif type == "array" then map(tostring) | join(",") else tostring end;
+to_entries[] | select(.key != "rulesets") | .key as $section | .value | to_entries[]
+  | "\($section)\t\(.key)\t\(.value | text | gsub("[\t\r\n]"; " "))"
+'
+
+load_json() {
+  local file="$1"
+  local settings="${TMP_DIR}/json.settings"
+  local rulesets="${TMP_DIR}/json.rulesets"
+  local section key value line name ruleset_file
+  local number=0
+
+  command -v jq > /dev/null 2>&1 \
+    || die 3 "A JSON config file needs jq, which was not found. Install jq, or use an INI file."
+
+  if ! jq -r "$JSON_SETTINGS_FILTER" "$file" > "$settings" 2> "$ERR_FILE" \
+    || ! jq -c '.rulesets // [] | .[]' "$file" > "$rulesets" 2> "$ERR_FILE"; then
+    die 2 "${file} is not a valid JSON config: $(head -c 300 "$ERR_FILE")"
+  fi
+
+  while IFS=$'\t' read -r section key value; do
+    case "$section" in
+      repository | security | actions | teams) ;;
+      *)
+        config_error "${file}: unknown section \"${section}\""
+        continue
+        ;;
+    esac
+    if ! known_setting "$section" "$key"; then
+      config_error "${file}: unknown key '${key}' in ${section}"
+      continue
+    fi
+    store_value "$section" "$key" "$value"
+  done < "$settings"
+
+  # An empty list means "no rulesets". A missing key means "use the defaults".
+  if jq -e 'has("rulesets")' "$file" > /dev/null; then
+    RULESETS_EXPLICIT=true
+  fi
+
+  while IFS= read -r line; do
+    number=$((number + 1))
+    ruleset_file="${TMP_DIR}/json-ruleset-${number}.json"
+    printf '%s\n' "$line" > "$ruleset_file"
+    name=$(jq -r '.name // empty' "$ruleset_file" 2> /dev/null)
+    if [ -z "$name" ]; then
+      config_error "${file}: ruleset ${number} has no name"
+    elif [ -n "$(config_get "ruleset:${name}" source)" ]; then
+      config_error "${file}: ruleset \"${name}\" appears twice"
+    else
+      store_value "ruleset:${name}" "" ""
+      store_value "ruleset:${name}" source "$ruleset_file"
+    fi
+  done < "$rulesets"
+}
+
+# Reads a top level string from format_json output, where top level keys are
+# the only ones indented by exactly two spaces.
+top_level_string() {
+  sed -n "s/^  \"$2\": \"\(.*\)\",\{0,1\}\$/\1/p" "$1" | sed 's/\\"/"/g; s/\\\\/\\/g'
+}
+
+# Checks a ruleset source file and makes the copy that will be sent to GitHub.
+prepare_source_ruleset() {
+  local name="$1"
+  local label="ruleset \"$1\""
+  local bom=$'\xef\xbb\xbf'
+  local source file prepared found target enforcement key
+
+  # The file is the whole definition, so other keys would be silently ignored.
+  for key in $RULESET_KEYS; do
+    case "$key" in
+      source | enabled) continue ;;
+    esac
+    [ -z "$(ruleset_get "$name" "$key")" ] \
+      || config_error "${label}: '${key}' cannot be combined with source"
+  done
+
+  source=$(ruleset_get "$name" source)
+  case "$source" in
+    /*) file="$source" ;;
+    *) file="${CONFIG_DIR}/${source}" ;;
+  esac
+  if [ ! -r "$file" ]; then
+    config_error "${label}: source file not found: ${file}"
+    return
+  fi
+  if command -v jq > /dev/null 2>&1 && ! jq -e 'type == "object"' "$file" > /dev/null 2>&1; then
+    config_error "${label}: ${file} is not a valid JSON object"
+    return
+  fi
+
+  SOURCE_COUNT=$((SOURCE_COUNT + 1))
+  prepared="${TMP_DIR}/source-${SOURCE_COUNT}.json"
+  sed "1s/^${bom}//" "$file" | format_json > "$prepared"
+
+  found=$(top_level_string "$prepared" name)
+  [ "$found" = "$name" ] \
+    || config_error "${label}: the name in ${file} is '${found}'. The two must match"
+  target=$(top_level_string "$prepared" target)
+  require_one_of "${label} target in ${file}" "$target" "branch tag push"
+  enforcement=$(top_level_string "$prepared" enforcement)
+  require_one_of "${label} enforcement in ${file}" "$enforcement" "active disabled evaluate"
+
+  if [ -n "$ENFORCEMENT_OVERRIDE" ]; then
+    sed "s/^  \"enforcement\": \"[a-z]*\"/  \"enforcement\": \"${ENFORCEMENT_OVERRIDE}\"/" \
+      "$prepared" > "${prepared}.override"
+    mv "${prepared}.override" "$prepared"
+  fi
+
+  store_value "ruleset:${name}" target "$target"
+  store_value "ruleset:${name}" prepared "$prepared"
 }
 
 require_one_of() {
@@ -524,6 +656,11 @@ validate_ruleset() {
 
   [ "$(ruleset_get "$name" enabled true)" = false ] && return 0
   require_boolean "${label} enabled" "$(ruleset_get "$name" enabled true)"
+
+  if [ -n "$(ruleset_get "$name" source)" ]; then
+    prepare_source_ruleset "$name"
+    return
+  fi
 
   target=$(ruleset_get "$name" target branch)
   require_one_of "${label} target" "$target" "branch tag push"
@@ -618,7 +755,7 @@ select_rulesets() {
   local source="built-in defaults"
   local names
 
-  if awk -F '\t' -v last="$default_lines" \
+  if [ "$RULESETS_EXPLICIT" = true ] || awk -F '\t' -v last="$default_lines" \
     'NR > last && $1 ~ /^ruleset:/ { found = 1 } END { exit !found }' "$STORE"; then
     awk -F '\t' -v last="$default_lines" 'NR > last || $1 !~ /^ruleset:/' "$STORE" > "$filtered"
     mv "$filtered" "$STORE"
@@ -626,7 +763,8 @@ select_rulesets() {
   fi
 
   names=$(ruleset_names | paste -s -d, -)
-  log_info "Rulesets from ${source}: ${names//,/, }"
+  names="${names//,/, }"
+  log_info "Rulesets from ${source}: ${names:-none}"
 }
 
 load_configuration() {
@@ -641,7 +779,13 @@ load_configuration() {
   if [ -n "$CONFIG_PATH" ]; then
     [ -r "$CONFIG_PATH" ] || die 2 "Config file not found or unreadable: $CONFIG_PATH"
     log_info "Loading config file: $CONFIG_PATH"
-    load_ini "$CONFIG_PATH" "$CONFIG_PATH" true
+    case "$CONFIG_PATH" in
+      */*) CONFIG_DIR="${CONFIG_PATH%/*}" ;;
+    esac
+    case "$CONFIG_PATH" in
+      *.json) load_json "$CONFIG_PATH" ;;
+      *) load_ini "$CONFIG_PATH" "$CONFIG_PATH" true ;;
+    esac
   else
     log_warn "No config file supplied, using built-in defaults"
   fi
@@ -1349,6 +1493,185 @@ export_ruleset() {
   fi
 }
 
+# Reads a live ruleset in the same shape and layout as an export.
+read_live_ruleset() {
+  local id="$1"
+  local out="$2"
+  gh_run api "repos/${SLUG}/rulesets/${id}" --jq "$EXPORT_FILTER" || return 1
+  format_json < "$OUT_FILE" > "$out"
+}
+
+# apply_source_ruleset NAME ID    ID is blank when the ruleset does not exist.
+apply_source_ruleset() {
+  local name="$1"
+  local id="$2"
+  local before="${TMP_DIR}/ruleset.before"
+  local after="${TMP_DIR}/ruleset.after"
+  local prepared users
+
+  prepared=$(ruleset_get "$name" prepared)
+  users=$(grep -c '"actor_type": "User"' "$prepared")
+  [ "$users" -eq 0 ] \
+    || log_warn "Ruleset \"${name}\": its source file lets ${users} named user(s) bypass it"
+
+  if [ -z "$id" ]; then
+    apply_change "create ruleset \"${name}\" from file" \
+      api -X POST "repos/${SLUG}/rulesets" --input "$prepared"
+    return
+  fi
+
+  if ! read_live_ruleset "$id" "$before"; then
+    read_failed "ruleset \"${name}\""
+    return 1
+  fi
+  if cmp -s "$prepared" "$before"; then
+    unchanged "ruleset \"${name}\""
+    return 0
+  fi
+  if [ "$DRY_RUN" = true ]; then
+    apply_change "update ruleset \"${name}\" (file differs from GitHub)"
+    return 0
+  fi
+
+  if ! gh_run api -X PUT "repos/${SLUG}/rulesets/${id}" --input "$prepared"; then
+    COUNT_FAILED=$((COUNT_FAILED + 1))
+    log_error "Failed: update ruleset \"${name}\": $(gh_error)"
+    return 1
+  fi
+
+  # A hand edited file can differ in layout only, or omit values GitHub fills in.
+  if read_live_ruleset "$id" "$after" && cmp -s "$before" "$after"; then
+    COUNT_UNCHANGED=$((COUNT_UNCHANGED + 1))
+    log_warn "Ruleset \"${name}\": GitHub stored no change, but the file differs from its copy and will be sent on every run. Export it again to stop that."
+  else
+    COUNT_CHANGED=$((COUNT_CHANGED + 1))
+    log_info "Changed: update ruleset \"${name}\""
+  fi
+}
+
+# Without jq, source files cannot be checked before GitHub receives them.
+confirm_unverified() {
+  local answer=""
+
+  [ "$SOURCE_COUNT" -gt 0 ] || return 0
+  command -v jq > /dev/null 2>&1 && return 0
+
+  log_warn "jq was not found, so ${SOURCE_COUNT} ruleset file(s) cannot be checked here. GitHub validates them on upload."
+  [ "$DRY_RUN" = true ] && return 0
+  if [ "$ACCEPT_UNVERIFIED" = true ]; then
+    log_info "Proceeding: --accept-unverified was given"
+    return 0
+  fi
+
+  [ -t 0 ] || die 3 "No terminal to confirm at. Install jq or use --accept-unverified. Nothing was changed."
+  printf 'Apply the unverified ruleset file(s)? [y/N] ' >&2
+  read -r answer
+  case "$answer" in
+    [yY] | [yY][eE][sS]) log_info "Proceeding: confirmed at the prompt" ;;
+    *) die 3 "Not confirmed. Nothing was changed." ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Export a whole repository
+# ---------------------------------------------------------------------------
+
+# These filters print one "key":value line per setting.
+PAIRS_FILTER='to_entries[] | "\(.key | tojson):\(.value | tojson)"'
+REPOSITORY_EXPORT_FILTER='{owner: .owner.login, name, visibility, description: (.description // ""),
+  default_branch, allow_forking, has_issues, has_wiki, has_projects, has_discussions,
+  allow_squash_merge, allow_merge_commit, allow_rebase_merge, allow_auto_merge,
+  allow_update_branch, delete_branch_on_merge, squash_merge_commit_title,
+  squash_merge_commit_message}'
+TEAMS_EXPORT_FILTER='.[] | "\(.slug | tojson):\(
+  if .permissions.admin then "admin" elif .permissions.maintain then "maintain"
+  elif .permissions.push then "push" elif .permissions.triage then "triage"
+  else "pull" end | tojson)"'
+
+export_failed() {
+  die 1 "Export failed reading $1, no file written: $(gh_error)"
+}
+
+# append_pairs DRAFT ENDPOINT JQ_FILTER
+append_pairs() {
+  gh_run api --paginate "$2" --jq "$3" || export_failed "$2"
+  paste -s -d, "$OUT_FILE" >> "$1"
+}
+
+export_config() {
+  local draft="${TMP_DIR}/export.draft"
+  local formatted="${TMP_DIR}/export.formatted"
+  local ids="${TMP_DIR}/export.ids"
+  local admin owner_type enabled allowed pinned alerts id
+  local separator=""
+  local count=0
+
+  OWNER="$CLI_OWNER"
+  REPO="$CLI_REPO"
+  SLUG="${OWNER}/${REPO}"
+  if ! is_name "$OWNER" || ! is_name "$REPO"; then
+    die 2 "--export-config needs a valid --owner and --repo"
+  fi
+
+  gh_run api "repos/${SLUG}" --jq '"\(.permissions.admin) \(.owner.type)"' \
+    || export_failed "repos/${SLUG}"
+  read -r admin owner_type < "$OUT_FILE"
+  [ "$admin" = true ] || die 3 "Admin permission on ${SLUG} is required"
+
+  printf '{"repository":{' > "$draft"
+  append_pairs "$draft" "repos/${SLUG}" "${REPOSITORY_EXPORT_FILTER} | ${PAIRS_FILTER}"
+
+  if gh_run api "repos/${SLUG}/vulnerability-alerts"; then
+    alerts=true
+  elif not_found; then
+    alerts=false
+  else
+    export_failed "vulnerability alert status"
+  fi
+  printf '},"security":{"vulnerability_alerts":%s},"actions":{' "$alerts" >> "$draft"
+
+  gh_run api "repos/${SLUG}/actions/permissions" \
+    --jq '"\(.enabled) \(.allowed_actions) \(.sha_pinning_required // false)"' \
+    || export_failed "Actions permissions"
+  read -r enabled allowed pinned < "$OUT_FILE"
+  if [ "$enabled" = true ]; then
+    printf '"manage":true,"allowed_actions":"%s","sha_pinning_required":%s,' "$allowed" "$pinned" >> "$draft"
+    if [ "$allowed" = selected ]; then
+      append_pairs "$draft" "repos/${SLUG}/actions/permissions/selected-actions" \
+        "{github_owned_allowed, verified_allowed, patterns_allowed} | ${PAIRS_FILTER}"
+      printf ',' >> "$draft"
+    fi
+    append_pairs "$draft" "repos/${SLUG}/actions/permissions/workflow" \
+      "{default_workflow_permissions, can_approve_pull_request_reviews} | ${PAIRS_FILTER}"
+  else
+    log_warn "Actions are disabled on ${SLUG}. Exported with manage = false"
+    printf '"manage":false' >> "$draft"
+  fi
+
+  printf '},"teams":{' >> "$draft"
+  if [ "$owner_type" = Organization ]; then
+    append_pairs "$draft" "repos/${SLUG}/teams?per_page=100" "$TEAMS_EXPORT_FILTER"
+  fi
+
+  printf '},"rulesets":[' >> "$draft"
+  gh_run api --paginate "repos/${SLUG}/rulesets?includes_parents=false&per_page=100" --jq '.[].id' \
+    || export_failed "rulesets"
+  cp "$OUT_FILE" "$ids"
+  while IFS= read -r id; do
+    [ -z "$id" ] && continue
+    gh_run api "repos/${SLUG}/rulesets/${id}" --jq "$EXPORT_FILTER" || export_failed "ruleset ${id}"
+    printf '%s' "$separator" >> "$draft"
+    cat "$OUT_FILE" >> "$draft"
+    separator=","
+    count=$((count + 1))
+  done < "$ids"
+  printf ']}\n' >> "$draft"
+
+  format_json < "$draft" > "$formatted"
+  cp "$formatted" "$EXPORT_CONFIG" 2> /dev/null || die 3 "Cannot write ${EXPORT_CONFIG}"
+  log_info "Exported ${SLUG} to ${EXPORT_CONFIG} with ${count} ruleset(s). Nothing on GitHub was changed."
+}
+
 # Prints why a ruleset on the repository is not managed, or nothing if it is.
 unmanaged_reason() {
   local name="$1"
@@ -1408,6 +1731,11 @@ apply_rulesets() {
       continue
     fi
 
+    if [ -n "$(ruleset_get "$name" source)" ]; then
+      apply_source_ruleset "$name" "$ids"
+      continue
+    fi
+
     if ! build_ruleset "$name" "$body" "$desired"; then
       COUNT_FAILED=$((COUNT_FAILED + 1))
       continue
@@ -1447,7 +1775,7 @@ NAMES_END
 parse_arguments() {
   while [ $# -gt 0 ]; do
     case "$1" in
-      -c | --config | -o | --owner | -r | --repo | --enforcement | --log-dir | --export-unmanaged)
+      -c | --config | -o | --owner | -r | --repo | --enforcement | --log-dir | --export-unmanaged | --export-config)
         if [ $# -lt 2 ]; then
           ARGUMENT_ERROR="Option $1 needs a value"
           return
@@ -1459,8 +1787,13 @@ parse_arguments() {
           --enforcement) ENFORCEMENT_OVERRIDE="$2" ;;
           --log-dir) LOG_DIR="$2" ;;
           --export-unmanaged) EXPORT_DIR="$2" ;;
+          --export-config) EXPORT_CONFIG="$2" ;;
         esac
         shift 2
+        ;;
+      --accept-unverified)
+        ACCEPT_UNVERIFIED=true
+        shift
         ;;
       -n | --dry-run)
         DRY_RUN=true
@@ -1489,6 +1822,15 @@ parse_arguments() {
     "" | active | disabled | evaluate) ;;
     *) ARGUMENT_ERROR="--enforcement must be active, disabled or evaluate" ;;
   esac
+
+  if [ -n "$EXPORT_CONFIG" ]; then
+    case "$EXPORT_CONFIG" in
+      *.json) ;;
+      *) ARGUMENT_ERROR="--export-config needs a file name ending in .json" ;;
+    esac
+    [ -z "${CONFIG_PATH}${EXPORT_DIR}" ] \
+      || ARGUMENT_ERROR="--export-config cannot be combined with --config or --export-unmanaged"
+  fi
 }
 
 main() {
@@ -1510,6 +1852,13 @@ main() {
 
   log_info "Starting ${SCRIPT_NAME} ${SCRIPT_VERSION} (dry_run=${DRY_RUN}), log file: ${LOG_FILE}"
   check_prerequisites
+
+  # Exporting only reads from GitHub, so it stops here.
+  if [ -n "$EXPORT_CONFIG" ]; then
+    export_config
+    exit 0
+  fi
+
   load_configuration
   log_info "Target repository: ${SLUG}"
 
@@ -1519,6 +1868,8 @@ main() {
       die 3 "Cannot write to export directory: ${EXPORT_DIR}"
     fi
   fi
+
+  confirm_unverified
 
   if ensure_repository; then
     apply_repository_settings
