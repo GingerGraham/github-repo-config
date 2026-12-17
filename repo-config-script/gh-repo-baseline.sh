@@ -24,7 +24,7 @@ set -u
 set -o pipefail
 
 SCRIPT_NAME="gh-repo-baseline"
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.1.0"
 
 DRY_RUN=false
 CONFIG_PATH=""
@@ -34,6 +34,8 @@ ENFORCEMENT_OVERRIDE=""
 LOG_DIR="./logs"
 LOG_FILE=""
 ARGUMENT_ERROR=""
+EXPORT_DIR=""
+EXPORTED_NAMES=""
 
 TMP_DIR=""
 STORE=""
@@ -157,6 +159,8 @@ Usage: ${SCRIPT_NAME}.sh [options]
   -n, --dry-run          Report what would change, write nothing to GitHub
       --enforcement MODE Force every ruleset to: active | disabled | evaluate
       --log-dir DIR      Log directory (default: ./logs)
+      --export-unmanaged DIR
+                         Save rulesets the config does not manage as JSON files
       --print-defaults   Print the built-in defaults as INI and exit
       --version          Print the version and exit
   -h, --help             Show this help
@@ -256,8 +260,23 @@ split_list() {
   done
 }
 
+# Never pipe into "grep -q" here. It exits at the first match, the writer can
+# then die of SIGPIPE, and pipefail reports a match as a failure.
 list_contains() {
-  split_list "$1" | grep -Fxq -- "$2"
+  local items
+  items=$(split_list "$1")
+  grep -Fxq -- "$2" <<< "$items"
+}
+
+# True when the first argument equals one of the others.
+is_one_of() {
+  local wanted="$1"
+  local candidate
+  shift
+  for candidate in "$@"; do
+    [ "$candidate" = "$wanted" ] && return 0
+  done
+  return 1
 }
 
 json_string() {
@@ -402,7 +421,7 @@ load_ini() {
         teams) ;;
         ruleset:*)
           # shellcheck disable=SC2086 # splitting the key list is intended
-          printf '%s\n' $RULESET_KEYS | grep -Fxq -- "$key" || known=false
+          is_one_of "$key" $RULESET_KEYS || known=false
           ;;
         *)
           S="$section" K="$key" awk -F '\t' \
@@ -1255,6 +1274,95 @@ RULES_END
     "$(json_string "$name")" "$target" "$enforcement" "$conditions" "$actors" "$rules" > "$body"
 }
 
+# The fields the ruleset API accepts when creating a ruleset.
+EXPORT_FILTER='{name, target, enforcement, bypass_actors, conditions, rules}
+  | with_entries(select(.value != null))'
+
+# Indent JSON so that it can be reviewed and compared. Reads standard input.
+format_json() {
+  awk '
+    function newline(   i) {
+      printf "\n"
+      for (i = 0; i < depth; i++) printf "  "
+    }
+    {
+      for (i = 1; i <= length($0); i++) {
+        c = substr($0, i, 1)
+        if (in_string) {
+          printf "%s", c
+          if (escaped) escaped = 0
+          else if (c == "\\") escaped = 1
+          else if (c == "\"") in_string = 0
+          continue
+        }
+        if (c == " " || c == "\t" || c == "\r") continue
+        if (opened) {
+          opened = 0
+          if (c == "}" || c == "]") { depth--; printf "%s", c; continue }
+          newline()
+        }
+        if (c == "\"") { in_string = 1; printf "%s", c }
+        else if (c == "{" || c == "[") { printf "%s", c; depth++; opened = 1 }
+        else if (c == "}" || c == "]") { depth--; newline(); printf "%s", c }
+        else if (c == ",") { printf "%s", c; newline() }
+        else if (c == ":") printf ": "
+        else printf "%s", c
+      }
+    }
+    END { printf "\n" }'
+}
+
+# export_ruleset ID NAME
+# Writes a local file only, so it also runs during a dry run.
+export_ruleset() {
+  local id="$1"
+  local name="$2"
+  local formatted="${TMP_DIR}/export.json"
+  local file_name
+  local target
+
+  file_name=$(printf '%s' "$name" | LC_ALL=C tr -c 'A-Za-z0-9_.-' '-')
+  case "$file_name" in
+    "" | .*) file_name="ruleset-${id}" ;;
+  esac
+  # Two names can reduce to one file name, especially on macOS which ignores case.
+  if grep -Fixq -- "$file_name" "$EXPORTED_NAMES"; then
+    file_name="${file_name}-${id}"
+  fi
+  printf '%s\n' "$file_name" >> "$EXPORTED_NAMES"
+  target="${EXPORT_DIR}/${file_name}.json"
+
+  if ! gh_run api "repos/${SLUG}/rulesets/${id}" --jq "$EXPORT_FILTER"; then
+    read_failed "ruleset \"${name}\""
+    return 1
+  fi
+  format_json < "$OUT_FILE" > "$formatted"
+
+  if cmp -s "$formatted" "$target"; then
+    log_info "Export already current: ${target}"
+  elif cp "$formatted" "$target" 2>/dev/null; then
+    log_info "Exported ruleset \"${name}\" to ${target}"
+  else
+    COUNT_FAILED=$((COUNT_FAILED + 1))
+    log_error "Cannot write export file: ${target}"
+    return 1
+  fi
+}
+
+# Prints why a ruleset on the repository is not managed, or nothing if it is.
+unmanaged_reason() {
+  local name="$1"
+  local names
+  names=$(ruleset_names)
+  if ! grep -Fxq -- "$name" <<< "$names"; then
+    printf 'is not in the config'
+  elif [ "$(ruleset_get "$name" enabled true)" = false ]; then
+    printf 'has enabled = false in the config'
+  elif [ "$(ruleset_get "$name" target branch)" = push ] && ! is_org_private; then
+    printf 'is a push ruleset in the config, which this repository cannot use'
+  fi
+}
+
 apply_rulesets() {
   local existing="${TMP_DIR}/rulesets.list"
   local body="${TMP_DIR}/ruleset.json"
@@ -1264,6 +1372,7 @@ apply_rulesets() {
   local ids
   local matches
   local listed_name
+  local reason
 
   if ! gh_run api --paginate "repos/${SLUG}/rulesets?includes_parents=false&per_page=100" \
     --jq '.[] | "\(.id)\t\(.name)"'; then
@@ -1322,8 +1431,11 @@ NAMES_END
 
   while IFS=$'\t' read -r id listed_name; do
     [ -z "$id" ] && continue
-    if ! ruleset_names | grep -Fxq -- "$listed_name"; then
-      log_warn "Ruleset \"${listed_name}\" exists on the repository but not in the config. Left unchanged."
+    reason=$(unmanaged_reason "$listed_name")
+    [ -z "$reason" ] && continue
+    log_warn "Ruleset \"${listed_name}\" exists on the repository but ${reason}. Left unchanged."
+    if [ -n "$EXPORT_DIR" ]; then
+      export_ruleset "$id" "$listed_name"
     fi
   done < "$existing"
 }
@@ -1335,7 +1447,7 @@ NAMES_END
 parse_arguments() {
   while [ $# -gt 0 ]; do
     case "$1" in
-      -c | --config | -o | --owner | -r | --repo | --enforcement | --log-dir)
+      -c | --config | -o | --owner | -r | --repo | --enforcement | --log-dir | --export-unmanaged)
         if [ $# -lt 2 ]; then
           ARGUMENT_ERROR="Option $1 needs a value"
           return
@@ -1346,6 +1458,7 @@ parse_arguments() {
           -r | --repo) CLI_REPO="$2" ;;
           --enforcement) ENFORCEMENT_OVERRIDE="$2" ;;
           --log-dir) LOG_DIR="$2" ;;
+          --export-unmanaged) EXPORT_DIR="$2" ;;
         esac
         shift 2
         ;;
@@ -1392,10 +1505,20 @@ main() {
   ERR_FILE="${TMP_DIR}/gh.err"
   : > "$STORE"
 
+  EXPORTED_NAMES="${TMP_DIR}/exported.names"
+  : > "$EXPORTED_NAMES"
+
   log_info "Starting ${SCRIPT_NAME} ${SCRIPT_VERSION} (dry_run=${DRY_RUN}), log file: ${LOG_FILE}"
   check_prerequisites
   load_configuration
   log_info "Target repository: ${SLUG}"
+
+  # Checked before anything is written to GitHub.
+  if [ -n "$EXPORT_DIR" ]; then
+    if ! mkdir -p "$EXPORT_DIR" 2>/dev/null || [ ! -w "$EXPORT_DIR" ]; then
+      die 3 "Cannot write to export directory: ${EXPORT_DIR}"
+    fi
+  fi
 
   if ensure_repository; then
     apply_repository_settings

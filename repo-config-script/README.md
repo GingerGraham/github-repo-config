@@ -4,7 +4,7 @@ Applies a standard set of settings, team access and rulesets to a GitHub reposit
 
 Run it as often as you like. It compares the repository with your configuration and writes only the differences.
 
-Version 2.0.0.
+Version 2.1.0.
 
 Upgrading from 1.x: rulesets no longer merge with the built-in ones. If your file has any `[ruleset]` section, check that each ruleset you want is written out in full. A short override such as only `bypass_teams` now stops with `rules is empty`.
 
@@ -107,6 +107,7 @@ If the repository does not exist and `create_if_missing = true`, a dry run can o
 | `-n`, `--dry-run` | Show what would change |
 | `--enforcement MODE` | Set **every** ruleset to `active`, `disabled` or `evaluate` |
 | `--log-dir DIR` | Log directory. Default `./logs` |
+| `--export-unmanaged DIR` | Save rulesets the config does not manage as JSON files |
 | `--print-defaults` | Print the built-in defaults |
 | `--version` | Print the version |
 | `-h`, `--help` | Show help |
@@ -260,7 +261,7 @@ Bypass modes are `pull_request` (branch only, and the branch default), `always` 
 
 ## Default rulesets
 
-Applied only when your file has **no** `[ruleset]` section. To change one, copy all of them from `--print-defaults` into your file and edit.
+Applied only when your file has no `[ruleset]` section. To change one, copy all of them from `--print-defaults` into your file and edit.
 
 | Ruleset | Protects | Effect |
 |---|---|---|
@@ -289,11 +290,38 @@ Then add the public key to GitHub as a signing key.
 | Settings in the configuration | Manual changes are overwritten |
 | Rulesets in the configuration | Rules and bypass list are replaced to match |
 | Rulesets not in the configuration | Left alone, with a `[WARN]` |
+| Rulesets whose section is skipped | Left alone, with a `[WARN]` |
 | Renamed ruleset | A new one is created. Delete the old one by hand |
 | Removed ruleset section | Nothing is deleted from GitHub. To switch one off, keep the section with `enforcement = disabled` |
 | Removed team line | The team keeps its access |
 | Organisation rulesets | Not read or changed |
 | Files in the repository | Not changed |
+
+## Rulesets created by hand
+
+A ruleset on the repository that the script does not manage is left alone and reported:
+
+```
+[WARN] Ruleset "hand made" exists on the repository but is not in the config. Left unchanged.
+```
+
+That covers rulesets missing from your file, those with `enabled = false`, and push rulesets on repositories that cannot use them. Matching is by name. A hand made ruleset with the same name as one in your file is overwritten.
+
+To keep a copy for review, add `--export-unmanaged`. It combines with `--dry-run`, which leaves GitHub untouched:
+
+```bash
+./gh-repo-baseline.sh -c .github/repo-baseline.ini --dry-run --export-unmanaged .github/rulesets
+```
+
+Each ruleset is written to `<name>.json`, with characters other than letters, digits, `.`, `_` and `-` replaced. Running again overwrites the file if the ruleset has changed, so keep the directory under version control. Files for rulesets since deleted from GitHub are not removed.
+
+The script does not apply these files yet. To recreate a ruleset that no longer exists:
+
+```bash
+gh api -X POST repos/OWNER/REPO/rulesets --input .github/rulesets/NAME.json
+```
+
+The files hold numeric IDs for teams, users and apps, so check `bypass_actors` before using one in another organisation.
 
 ## Logs
 
